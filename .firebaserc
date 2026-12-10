@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "sugid-5f349"
+  },
+  "targets": {
+    "sugid-5f349": {
+      "hosting": {
+        "sugid-5f349-e1b41": [
+          "sugid-5f349-e1b41"
+        ]
+      }
+    }
+  }
+}

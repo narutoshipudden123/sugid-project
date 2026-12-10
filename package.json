@@ -1,0 +1,17 @@
+{
+  "name": "sugid-emulator-security-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "staff:claims": "node scripts/staff_claims_cli.cjs",
+    "test:security": "mocha --timeout 30000 test/security/*.test.cjs",
+    "test:staff-claims": "node --test test/staff_claims_cli.test.cjs"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "3.0.3",
+    "chai": "^6.3.0",
+    "firebase": "10.14.1",
+    "firebase-admin": "^14.5.1",
+    "mocha": "11.1.0"
+  }
+}

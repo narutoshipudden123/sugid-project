@@ -1,0 +1,438 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return signedIn() && request.auth.token.role == role;
+    }
+
+    function isStaffActive() {
+      return request.auth.token.isActive == true;
+    }
+
+    function isDispatcher() {
+      return hasRole('dispatcher') && isStaffActive();
+    }
+
+    function isAdmin() {
+      return hasRole('admin') && isStaffActive();
+    }
+
+    function isCitizen() {
+      return signedIn()
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'citizen'
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true;
+    }
+
+    function isAgency() {
+      return hasRole('agency')
+          && request.auth.token.agency is string
+          && isStaffActive();
+    }
+
+    function historyEntryMatches(status, sizeBefore) {
+      let history = request.resource.data.statusHistory;
+      let oldHistory = resource.data.get('statusHistory', []);
+      let entry = history[history.size() - 1];
+      return history is list
+          && history.size() == sizeBefore + 1
+          && history.hasAll(oldHistory)
+          && entry is map
+          && entry.keys().hasOnly([
+            'status',
+            'changedById',
+            'changedByName',
+            'timestamp',
+            'note'
+          ])
+          && entry.keys().hasAll([
+            'status',
+            'changedById',
+            'changedByName',
+            'timestamp'
+          ])
+          && entry.status == status
+          && entry.changedById == request.auth.uid
+          && entry.changedByName is string
+          && entry.timestamp is timestamp
+          && (!('note' in entry) || entry.note is string);
+    }
+
+    function dispatcherTransitionIsValid() {
+      let oldStatus = resource.data.status;
+      let newStatus = request.resource.data.status;
+      return (oldStatus == 'Pending'
+              && newStatus in ['Verified', 'Rejected'])
+          || (oldStatus == 'Verified'
+              && newStatus == 'Dispatched'
+              && request.resource.data.assignedAgency is string
+              && request.resource.data.assignedAgency.size() > 0);
+    }
+
+    function validDispatcherUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let statusChanged = changed.hasAny(['status']);
+      // Staff must be explicitly active (isActive claim == true) to update incidents.
+      let isStaffActive = request.auth.token.isActive == true;
+      return changed.hasOnly([
+            'status',
+            'priority',
+            'assignedAgency',
+            'assignedResponderId',
+            'resolutionNotes',
+            'statusHistory',
+            'updatedAt'
+          ])
+          && changed.hasAll(['statusHistory', 'updatedAt'])
+          && request.resource.data.updatedAt is timestamp
+          && request.resource.data.updatedAt <= request.time
+          && request.resource.data.priority in ['Standard', 'High', 'Urgent']
+          && historyEntryMatches(
+            request.resource.data.status,
+            resource.data.get('statusHistory', []).size()
+          )
+          && (statusChanged
+              ? dispatcherTransitionIsValid()
+              : request.resource.data.status == resource.data.status)
+          && (!changed.hasAny(['assignedAgency', 'assignedResponderId'])
+              || ((resource.data.status == 'Verified'
+                      || resource.data.status == 'Dispatched')
+                  && request.resource.data.status == 'Dispatched'))
+          && isStaffActive;
+    }
+
+    function validAgencyUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let oldStatus = resource.data.status;
+      let newStatus = request.resource.data.status;
+      let isAcknowledging = oldStatus == 'Dispatched'
+          && newStatus == 'Acknowledged';
+      let isStarting = oldStatus == 'Acknowledged'
+          && newStatus == 'InProgress';
+      let isProgressNote = oldStatus == 'InProgress'
+          && newStatus == 'InProgress';
+      let isResolving = oldStatus == 'InProgress'
+          && newStatus == 'Resolved'
+          && request.resource.data.resolutionNotes is string
+          && request.resource.data.resolutionNotes.size() > 0;
+      return changed.hasOnly([
+            'status',
+            'resolutionNotes',
+            'statusHistory',
+            'updatedAt'
+          ])
+          && changed.hasAll(['statusHistory', 'updatedAt'])
+          && request.resource.data.updatedAt is timestamp
+          && request.resource.data.updatedAt <= request.time
+          && historyEntryMatches(
+            newStatus,
+            resource.data.get('statusHistory', []).size()
+          )
+          && (isAcknowledging || isStarting || isProgressNote || isResolving)
+          && (!isProgressNote
+              || (changed.hasAny(['statusHistory'])
+                  && request.resource.data.statusHistory[
+                    request.resource.data.statusHistory.size() - 1
+                  ].note is string
+                  && request.resource.data.statusHistory[
+                    request.resource.data.statusHistory.size() - 1
+                  ].note.size() > 0));
+    }
+
+    function allowedIncidentFields() {
+      return request.resource.data.keys().hasOnly([
+        'id',
+        'reporterId',
+        'reporterName',
+        'reporterPhone',
+        'category',
+        'description',
+        'photoUrl',
+        'latitude',
+        'longitude',
+        'locationIsKnown',
+        'address',
+        'barangay',
+        'city',
+        'status',
+        'priority',
+        'assignedAgency',
+        'assignedResponderId',
+        'resolutionNotes',
+        'statusHistory',
+        'coReporters',
+        'incidentTime',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function hasValidPhotoUrlForCitizens() {
+      // Citizen-created incidents must have a non-empty photoUrl string
+      return !isCitizen()
+          || (request.resource.data.photoUrl is string
+            && request.resource.data.photoUrl.size() > 0);
+    }
+
+    match /incidents/{incidentId} {
+      allow get, list: if isAdmin()
+        || isDispatcher()
+        || (isCitizen() && resource.data.reporterId == request.auth.uid)
+        || (isAgency()
+          && resource.data.assignedAgency == request.auth.token.agency);
+
+      allow create: if isCitizen()
+        && allowedIncidentFields()
+        && request.resource.data.keys().hasAll([
+          'id',
+          'reporterId',
+          'reporterName',
+          'reporterPhone',
+          'category',
+          'description',
+          'latitude',
+          'longitude',
+          'locationIsKnown',
+          'address',
+          'barangay',
+          'city',
+          'status',
+          'priority',
+          'statusHistory',
+          'coReporters',
+          'incidentTime',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.id == incidentId
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.reporterName is string
+        && request.resource.data.reporterName.size() > 0
+        && request.resource.data.reporterName.size() <= 120
+        && request.resource.data.reporterPhone is string
+        && request.resource.data.reporterPhone.size() <= 40
+        && request.resource.data.category in ['Fire', 'Flood', 'Accident', 'Hazard']
+        && request.resource.data.description is string
+        && request.resource.data.description.size() >= 10
+        && request.resource.data.description.size() <= 1000
+        && request.resource.data.latitude is number
+        && request.resource.data.latitude >= -90
+        && request.resource.data.latitude <= 90
+        && request.resource.data.longitude is number
+        && request.resource.data.longitude >= -180
+        && request.resource.data.longitude <= 180
+        && request.resource.data.locationIsKnown == true
+        && request.resource.data.address is string
+        && request.resource.data.address.size() > 0
+        && request.resource.data.address.size() <= 240
+        && request.resource.data.barangay is string
+        && request.resource.data.barangay.size() > 0
+        && request.resource.data.barangay.size() <= 120
+        && request.resource.data.city == 'Iloilo City'
+        && request.resource.data.status == 'Pending'
+        && request.resource.data.priority
+          == (request.resource.data.category == 'Fire' ? 'High' : 'Standard')
+        && request.resource.data.coReporters is list
+        && request.resource.data.coReporters.size() == 0
+        && (!('assignedAgency' in request.resource.data)
+          || request.resource.data.assignedAgency == null)
+        && (!('assignedResponderId' in request.resource.data)
+          || request.resource.data.assignedResponderId == null)
+        && (!('resolutionNotes' in request.resource.data)
+          || request.resource.data.resolutionNotes == null)
+        && hasValidPhotoUrlForCitizens()
+        && request.resource.data.statusHistory is list
+        && request.resource.data.statusHistory.size() == 1
+        && request.resource.data.statusHistory[0] is map
+        && request.resource.data.statusHistory[0].keys().hasOnly([
+          'status',
+          'changedById',
+          'changedByName',
+          'timestamp',
+          'note'
+        ])
+        && request.resource.data.statusHistory[0].keys().hasAll([
+          'status',
+          'changedById',
+          'changedByName',
+          'timestamp'
+        ])
+        && request.resource.data.statusHistory[0].changedByName is string
+        && request.resource.data.statusHistory[0].changedByName.size() > 0
+        && request.resource.data.statusHistory[0].changedByName.size() <= 120
+        && request.resource.data.statusHistory[0].status == 'Pending'
+        && request.resource.data.statusHistory[0].changedById == request.auth.uid
+        && request.resource.data.statusHistory[0].timestamp is timestamp
+        && (!('note' in request.resource.data.statusHistory[0])
+          || (request.resource.data.statusHistory[0].note is string
+            && request.resource.data.statusHistory[0].note.size() <= 250))
+        && request.resource.data.incidentTime is timestamp
+        && request.resource.data.incidentTime <= request.time + duration.value(2, 'm')
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.createdAt <= request.time
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.updatedAt <= request.time;
+
+      allow update: if isAdmin()
+        && validDispatcherUpdate()
+        || (isDispatcher() && validDispatcherUpdate())
+        || (isAgency()
+          && resource.data.assignedAgency == request.auth.token.agency
+          && validAgencyUpdate());
+
+      allow delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if signedIn()
+        && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly([
+          'uid',
+          'phoneNumber',
+          'fullName',
+          'barangay',
+          'role',
+          'isActive',
+          'createdAt'
+        ])
+        && request.resource.data.keys().hasAll([
+          'uid',
+          'phoneNumber',
+          'fullName',
+          'barangay',
+          'role',
+          'isActive',
+          'createdAt'
+        ])
+        && request.resource.data.uid is string
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.phoneNumber is string
+        && request.resource.data.phoneNumber.size() > 0
+        && request.resource.data.phoneNumber.size() <= 40
+        && request.auth.token.get('phone_number', null) is string
+        && request.resource.data.phoneNumber == request.auth.token.phone_number
+        && request.resource.data.fullName is string
+        && request.resource.data.fullName.size() > 0
+        && request.resource.data.fullName.size() <= 120
+        && request.resource.data.barangay is string
+        && request.resource.data.barangay.size() > 0
+        && request.resource.data.barangay.size() <= 120
+        && request.resource.data.role == 'citizen'
+        && request.resource.data.isActive == true
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.createdAt == request.time;
+      function isValidRequiredProfileString(data, field, maxLen) {
+        return field in data
+            && data[field] is string
+            && data[field].trim().size() > 0
+            && data[field].size() <= maxLen;
+      }
+
+      function isValidOptionalProfileString(data, field, maxLen) {
+        return !(field in data)
+            || data[field] == null
+            || (data[field] is string
+                && data[field].trim().size() > 0
+                && data[field].size() <= maxLen);
+      }
+
+      function isValidCitizenProfileUpdate() {
+        let data = request.resource.data;
+        return resource != null
+            && resource.data != null
+            && resource.data.get('role', null) == 'citizen'
+            && resource.data.get('isActive', false) == true
+            && (!('role' in request.auth.token)
+                || request.auth.token.role == 'citizen')
+            && data.diff(resource.data).affectedKeys().hasOnly([
+              'fullName',
+              'barangay',
+              'emergencyContactName',
+              'emergencyContactPhone'
+            ])
+            && isValidRequiredProfileString(data, 'fullName', 120)
+            && isValidRequiredProfileString(data, 'barangay', 120)
+            && isValidOptionalProfileString(data, 'emergencyContactName', 120)
+            && isValidOptionalProfileString(data, 'emergencyContactPhone', 40);
+      }
+
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && isValidCitizenProfileUpdate();
+      allow delete: if false;
+    }
+
+    match /advisories/{advisoryId} {
+      allow read: if true;
+      allow create, update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Retired: client-side OTP in phone_verifications is replaced by Firebase
+    // Phone Auth. All client access is denied; Admin SDK can still clean up
+    // any legacy documents.
+    match /phone_verifications/{phoneNumber} {
+      allow read, write: if false;
+    }
+
+    // Units collection for dispatcher fleet management
+    match /units/{unitId} {
+      allow read: if isDispatcher() || isAdmin() || isAgency();
+      allow create, update: if isDispatcher() || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Call logs for dispatcher 911 intake
+    match /call_logs/{logId} {
+      function isNonEmptyBoundedString(value, maxLen) {
+        return value is string
+            && value.trim().size() > 0
+            && value.size() <= maxLen;
+      }
+
+      function isValidCallLogCreate() {
+        let data = request.resource.data;
+        let fields = [
+          'id',
+          'callerName',
+          'callerPhone',
+          'category',
+          'priority',
+          'description',
+          'dispatcherId',
+          'dispatcherName',
+          'createdAt',
+          'incidentId'
+        ];
+        return data.keys().hasOnly(fields)
+            && data.keys().hasAll(fields)
+            && isNonEmptyBoundedString(data.id, 120)
+            && data.id == logId
+            && isNonEmptyBoundedString(data.callerName, 120)
+            && isNonEmptyBoundedString(data.callerPhone, 40)
+            && isNonEmptyBoundedString(data.category, 60)
+            && isNonEmptyBoundedString(data.priority, 40)
+            && isNonEmptyBoundedString(data.description, 1000)
+            && data.dispatcherId is string
+            && data.dispatcherId == request.auth.uid
+            && isNonEmptyBoundedString(data.dispatcherName, 120)
+            && data.createdAt is timestamp
+            && data.createdAt == request.time
+            && (data.incidentId == null
+                || isNonEmptyBoundedString(data.incidentId, 120));
+      }
+
+      allow read: if isDispatcher() || isAdmin();
+      allow create: if (isDispatcher() || isAdmin())
+        && isValidCallLogCreate();
+      allow update, delete: if isAdmin();
+    }
+  }
+}

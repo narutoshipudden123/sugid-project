@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "996718702484",
+    "project_id": "sugid-5f349",
+    "storage_bucket": "sugid-5f349.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:996718702484:android:b1e41e0ca32a4bdd58a981",
+        "android_client_info": {
+          "package_name": "com.example.sugid"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCUZ-KhltZx11bsyTpAFoOjnlXNnj-jNO0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

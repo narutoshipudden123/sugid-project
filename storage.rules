@@ -1,0 +1,97 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Citizens authenticate with email/password (no custom role claim); their
+    // active citizen role lives in Firestore /users/{uid}.
+    function isActiveCitizen() {
+      return request.auth != null
+          && firestore.exists(
+            /databases/(default)/documents/users/$(request.auth.uid)
+          )
+          && firestore.get(
+            /databases/(default)/documents/users/$(request.auth.uid)
+          ).data.role == 'citizen'
+          && firestore.get(
+            /databases/(default)/documents/users/$(request.auth.uid)
+          ).data.isActive == true;
+    }
+
+    function incidentExists(incidentId) {
+      return firestore.exists(
+        /databases/(default)/documents/incidents/$(incidentId)
+      );
+    }
+
+    // Citizens upload draft photos before creating /incidents/{incidentId}.
+    // Once an incident document exists, only its reporter can read its photo.
+    function isDraftOrOwnIncident(incidentId) {
+      return !incidentExists(incidentId)
+          || firestore.get(
+            /databases/(default)/documents/incidents/$(incidentId)
+          ).data.reporterId == request.auth.uid;
+    }
+
+    // Photo evidence path structure: incident_photos/{incidentId}/{reporterUid}_{timestamp}.jpg
+    // This embeds the reporter's Firebase UID in the path for authorization.
+    match /incident_photos/{incidentId}/{photoName} {
+      // Citizens can create a new draft photo under their own UID only before
+      // /incidents/{incidentId} exists. Overwrites (update) are denied so
+      // submitted and draft objects remain immutable.
+      allow create: if isActiveCitizen()
+          && photoName.matches('^' + request.auth.uid + '_.*')
+          && !incidentExists(incidentId)
+          && request.resource.contentType.matches('image/.*')
+          && request.resource.size < 5 * 1024 * 1024;
+
+      // Dispatchers, admins, and assigned agencies can upload incident photos.
+      // Staff must be explicitly active (isActive claim == true).
+      // Agency assignment is checked against the incident document.
+      allow write: if request.auth != null
+          && request.auth.token.get('isActive', false) == true
+          && (request.auth.token.role == 'dispatcher'
+              || request.auth.token.role == 'admin'
+              || (request.auth.token.role == 'agency'
+                  && request.auth.token.agency is string
+                  && firestore.get(
+                    /databases/(default)/documents/incidents/$(incidentId)
+                  ).data.assignedAgency == request.auth.token.agency))
+          && request.resource.contentType.matches('image/.*')
+          && request.resource.size < 5 * 1024 * 1024;
+
+      // Citizens can delete only their own draft photos before the incident is
+      // created in Firestore. Submitted evidence cannot be deleted by citizens.
+      allow delete: if isActiveCitizen()
+          && photoName.matches('^' + request.auth.uid + '_.*')
+          && !incidentExists(incidentId);
+
+      // Citizens can read only their own UID-prefixed photos, and for existing
+      // incidents only when they are the incident's reporterId.
+      allow read: if isActiveCitizen()
+          && photoName.matches('^' + request.auth.uid + '_.*')
+          && isDraftOrOwnIncident(incidentId);
+
+      // Dispatchers and admins can read photos from incidents they have access to.
+      // Staff must be explicitly active (isActive claim == true).
+      allow read: if request.auth != null
+          && request.auth.token.get('isActive', false) == true
+          && (request.auth.token.role == 'dispatcher'
+              || request.auth.token.role == 'admin');
+
+      // Agencies can read photos only from incidents assigned to their agency.
+      // Agency must be explicitly active (isActive claim == true).
+      allow read: if request.auth != null
+          && request.auth.token.get('isActive', false) == true
+          && request.auth.token.role == 'agency'
+          && request.auth.token.agency is string
+          && firestore.get(
+            /databases/(default)/documents/incidents/$(incidentId)
+          ).data.assignedAgency == request.auth.token.agency;
+    }
+
+    // All other paths: deny by default
+    match /{otherPath=**} {
+      allow read, write: if false;
+    }
+  }
+}
